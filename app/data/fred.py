@@ -45,10 +45,13 @@ def fetch_series(
         raise FredError(f"{series_id} 요청이 거부됐습니다. (HTTP {response.status_code})")
 
     values: dict[pd.Timestamp, float] = {}
-    for row in response.json().get("observations", []):
-        # 휴일 등 값이 없는 날은 "."으로 온다.
-        if row["value"] != ".":
-            values[pd.Timestamp(row["date"])] = float(row["value"])
+    try:
+        for row in response.json()["observations"]:
+            # 휴일 등 값이 없는 날은 "."으로 온다.
+            if row["value"] != ".":
+                values[pd.Timestamp(row["date"])] = float(row["value"])
+    except (ValueError, KeyError, TypeError):
+        raise FredError(f"{series_id} 응답 형식이 예상과 다릅니다.") from None
     if not values:
         raise FredError(f"{series_id}에 {start.isoformat()} 이후 값이 없습니다.")
     series = pd.Series(values, name=series_id, dtype=float)

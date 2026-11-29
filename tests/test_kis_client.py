@@ -241,3 +241,61 @@ def test_missing_keys_are_rejected() -> None:
     with pytest.raises(KisError) as error:
         KisClient(make_settings(kis_app_key=""))
     assert error.value.code == "CONFIG"
+
+
+def test_price_with_non_numeric_value_is_rejected(tmp_path: Path) -> None:
+    fake = FakeKis()
+    fake.responses = [ok({"output": {"last": "N/A", "base": "1", "tvol": "1"}})]
+    client, _ = make_client(fake, tmp_path)
+
+    with pytest.raises(KisError) as error:
+        client.get_price("AAPL", "NAS")
+    assert error.value.code == "PARSE"
+
+
+def test_balance_row_without_quantity_field_is_rejected(tmp_path: Path) -> None:
+    row = make_row("AAPL", "10")
+    del row["ovrs_cblc_qty"]
+    fake = FakeKis()
+    fake.responses = [ok({"output1": [row]})]
+    client, _ = make_client(fake, tmp_path)
+
+    with pytest.raises(KisError) as error:
+        client.get_balance()
+    assert error.value.code == "PARSE"
+    assert "ovrs_cblc_qty" in error.value.message
+
+
+def test_balance_counts_duplicated_holding_once(tmp_path: Path) -> None:
+    fake = FakeKis()
+    fake.responses = [
+        ok({"output1": [make_row("AAPL", "10")]}),
+        ok({"output1": [make_row("AAPL", "10")]}),
+        ok({"output1": []}),
+    ]
+    client, _ = make_client(fake, tmp_path)
+
+    assert [h.symbol for h in client.get_balance()] == ["AAPL"]
+
+
+def test_balance_stops_when_pages_never_end(tmp_path: Path) -> None:
+    fake = FakeKis()
+    fake.responses = [ok({"output1": []}, tr_cont="M") for _ in range(30)]
+    client, _ = make_client(fake, tmp_path)
+
+    with pytest.raises(KisError) as error:
+        client.get_balance()
+    assert error.value.code == "PAGING"
+
+
+def test_token_network_failure_is_reported_as_kis_error(tmp_path: Path) -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    settings = make_settings()
+    http = httpx.Client(base_url=settings.kis_base_url, transport=httpx.MockTransport(refuse))
+    client = KisClient(settings, http=http, token_path=tmp_path / "token.json", min_interval=0)
+
+    with pytest.raises(KisError) as error:
+        client.get_price("AAPL", "NAS")
+    assert error.value.code == "NETWORK"

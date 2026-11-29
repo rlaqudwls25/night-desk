@@ -28,6 +28,7 @@ BALANCE_EXCHANGES = {"paper": ("NASD", "NYSE", "AMEX"), "live": ("NASD",)}
 RATE_LIMIT_CODE = "EGW00201"
 TOKEN_ERROR_CODES = {"EGW00121", "EGW00123"}
 MAX_ATTEMPTS = 3
+MAX_BALANCE_PAGES = 20
 TOKEN_REFRESH_MARGIN = timedelta(hours=1)
 
 
@@ -71,25 +72,28 @@ class KisClient:
         body, _ = self._get(PRICE_PATH, PRICE_TR_ID, {"AUTH": "", "EXCD": exchange, "SYMB": symbol})
         output = body.get("output") or {}
         # 없는 종목이면 KIS가 오류 대신 빈 값을 돌려준다.
-        if not output.get("last"):
+        last = to_decimal(output.get("last"))
+        if last <= 0:
             raise KisError("NO_PRICE", f"{exchange} {symbol}의 현재가를 찾지 못했습니다.")
         return Quote(
             symbol=symbol,
-            last=to_decimal(output.get("last")),
+            last=last,
             prev_close=to_decimal(output.get("base")),
             volume=int(to_decimal(output.get("tvol"))),
         )
 
     def get_balance(self) -> list[Holding]:
-        holdings: list[Holding] = []
+        # 거래소별 조회가 같은 종목을 겹쳐 돌려줘도 한 번만 센다.
+        holdings: dict[tuple[str, str], Holding] = {}
         for exchange in BALANCE_EXCHANGES[self._settings.trading_env]:
-            holdings.extend(self._get_balance_of(exchange))
-        return holdings
+            for holding in self._get_balance_of(exchange):
+                holdings[(holding.exchange, holding.symbol)] = holding
+        return list(holdings.values())
 
     def _get_balance_of(self, exchange: str) -> list[Holding]:
         holdings: list[Holding] = []
         fk, nk, tr_cont = "", "", ""
-        while True:
+        for _ in range(MAX_BALANCE_PAGES):
             body, next_cont = self._get(
                 BALANCE_PATH,
                 BALANCE_TR_ID,
@@ -113,6 +117,9 @@ class KisClient:
             fk = str(body.get("ctx_area_fk200", ""))
             nk = str(body.get("ctx_area_nk200", ""))
             tr_cont = "N"
+        raise KisError(
+            "PAGING", f"{exchange} 잔고가 {MAX_BALANCE_PAGES}쪽을 넘어 조회를 멈췄습니다."
+        )
 
     def _get(
         self, path: str, tr_id: str, params: dict[str, str], tr_cont: str = ""
@@ -194,14 +201,19 @@ class KisClient:
 
     def _issue_token(self) -> None:
         # 발급은 1분에 1회로 제한되므로 파일에 저장해 재사용한다.
-        response = self._http.post(
-            TOKEN_PATH,
-            json={
-                "grant_type": "client_credentials",
-                "appkey": self._settings.kis_app_key.get_secret_value(),
-                "appsecret": self._settings.kis_app_secret.get_secret_value(),
-            },
-        )
+        try:
+            response = self._http.post(
+                TOKEN_PATH,
+                json={
+                    "grant_type": "client_credentials",
+                    "appkey": self._settings.kis_app_key.get_secret_value(),
+                    "appsecret": self._settings.kis_app_secret.get_secret_value(),
+                },
+            )
+        except httpx.TransportError as error:
+            raise KisError(
+                "NETWORK", f"토큰 발급 요청에 실패했습니다. ({type(error).__name__})"
+            ) from None
         body = parse_body(response)
         token = body.get("access_token")
         expires = body.get("access_token_token_expired")
@@ -238,20 +250,34 @@ def parse_body(response: httpx.Response) -> dict[str, Any]:
 
 
 def to_decimal(value: object) -> Decimal:
-    try:
-        return Decimal(str(value).strip() or "0")
-    except InvalidOperation:
+    text = "" if value is None else str(value).strip()
+    if not text:
         return Decimal("0")
+    # 숫자가 아닌 값을 0으로 넘기면 수량·손익 계산이 조용히 틀어진다.
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        number = Decimal("NaN")
+    if not number.is_finite():
+        raise KisError("PARSE", f"숫자가 아닌 값을 받았습니다. ({text[:20]})")
+    return number
+
+
+def require_field(row: dict[str, Any], key: str) -> object:
+    # 필드명이 바뀌면 보유 수량이 0으로 읽히므로 없는 항목은 오류로 올린다.
+    if key not in row:
+        raise KisError("PARSE", f"응답에 {key} 항목이 없습니다.")
+    return row[key]
 
 
 def to_holding(row: dict[str, Any]) -> Holding:
     return Holding(
-        symbol=str(row.get("ovrs_pdno", "")),
+        symbol=str(require_field(row, "ovrs_pdno")),
         name=str(row.get("ovrs_item_name", "")),
         exchange=str(row.get("ovrs_excg_cd", "")),
-        quantity=int(to_decimal(row.get("ovrs_cblc_qty"))),
-        avg_price=to_decimal(row.get("pchs_avg_pric")),
-        current_price=to_decimal(row.get("now_pric2")),
+        quantity=int(to_decimal(require_field(row, "ovrs_cblc_qty"))),
+        avg_price=to_decimal(require_field(row, "pchs_avg_pric")),
+        current_price=to_decimal(require_field(row, "now_pric2")),
         eval_amount=to_decimal(row.get("ovrs_stck_evlu_amt")),
         pnl_amount=to_decimal(row.get("frcr_evlu_pfls_amt")),
         pnl_rate=to_decimal(row.get("evlu_pfls_rt")),

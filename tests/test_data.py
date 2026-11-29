@@ -96,3 +96,9 @@ def test_fetch_series_rejects_empty_result() -> None:
     client, _ = make_fred_client(httpx.Response(200, json={"observations": []}))
     with pytest.raises(FredError, match="값이 없습니다"):
         fetch_series("VIXCLS", "fred-key", date(2026, 11, 1), http=client)
+
+
+def test_fetch_series_rejects_unexpected_body() -> None:
+    client, _ = make_fred_client(httpx.Response(200, text="<html>maintenance</html>"))
+    with pytest.raises(FredError, match="형식"):
+        fetch_series("VIXCLS", "fred-key", date(2026, 11, 1), http=client)

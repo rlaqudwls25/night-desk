@@ -1,3 +1,5 @@
+import random
+
 import pandas as pd
 import pytest
 
@@ -12,7 +14,7 @@ from app.analysis.indicators import (
 )
 
 
-def make_series(values: list[float]) -> "pd.Series[float]":
+def make_series(values: list[float]) -> pd.Series[float]:
     return pd.Series(values, dtype=float)
 
 
@@ -35,11 +37,12 @@ def test_sma_averages_last_n_values() -> None:
     assert sma.tolist()[2:] == [2.0, 3.0, 4.0]
 
 
-def test_ema_weights_recent_values() -> None:
-    # 기간 3이면 알파 0.5: 1 → 1.5 → 2.25
-    ema = compute_ema(make_series([1, 2, 3]), 3)
-    assert ema.iloc[-1] == pytest.approx(2.25)
+def test_ema_starts_from_average_of_first_period() -> None:
+    # 기간 3, 알파 0.5: 첫 값은 (1+2+3)/3 = 2, 다음은 2 + 0.5×(6−2) = 4
+    ema = compute_ema(make_series([1, 2, 3, 6]), 3)
     assert ema.iloc[:2].isna().all()
+    assert ema.iloc[2] == pytest.approx(2.0)
+    assert ema.iloc[3] == pytest.approx(4.0)
 
 
 def test_rsi_is_100_when_only_rising() -> None:
@@ -120,3 +123,109 @@ def test_add_indicators_keeps_bars_and_adds_columns() -> None:
     assert len(result) == len(bars)
     assert not result.iloc[-1].isna().any()
     assert "sma20" not in bars.columns
+
+
+# ---- 반복문으로 따로 짠 교과서 구현과의 대조 ----
+
+
+def smooth_reference(values: list[float], period: int, alpha: float) -> list[float | None]:
+    result: list[float | None] = [None] * len(values)
+    level = sum(values[:period]) / period
+    result[period - 1] = level
+    for position in range(period, len(values)):
+        level += alpha * (values[position] - level)
+        result[position] = level
+    return result
+
+
+def make_random_market(length: int) -> tuple[list[float], list[float], list[float]]:
+    random.seed(7)
+    close = [100.0]
+    for _ in range(length - 1):
+        close.append(max(1.0, close[-1] * (1 + random.gauss(0.0004, 0.02))))
+    high = [price * (1 + abs(random.gauss(0, 0.01))) for price in close]
+    low = [price * (1 - abs(random.gauss(0, 0.01))) for price in close]
+    return high, low, close
+
+
+def assert_matches(ours: pd.Series[float], reference: list[float | None]) -> None:
+    assert len(ours) == len(reference)
+    for position, expected in enumerate(reference):
+        if expected is None:
+            assert pd.isna(ours.iloc[position]), f"{position}번째가 비어 있어야 한다"
+        else:
+            assert ours.iloc[position] == pytest.approx(expected, abs=1e-9), f"{position}번째"
+
+
+def test_indicators_match_reference_implementation_on_every_bar() -> None:
+    period = 14
+    high, low, close = make_random_market(300)
+    count = len(close)
+
+    change = [close[i] - close[i - 1] for i in range(1, count)]
+    gain = smooth_reference([max(value, 0.0) for value in change], period, 1 / period)
+    loss = smooth_reference([max(-value, 0.0) for value in change], period, 1 / period)
+    rsi: list[float | None] = [None]
+    for up, down in zip(gain, loss, strict=True):
+        if up is None or down is None:
+            rsi.append(None)
+        else:
+            rsi.append(100.0 if down == 0 else 100 - 100 / (1 + up / down))
+
+    true_range = [
+        max(high[i] - low[i], abs(high[i] - close[i - 1]), abs(low[i] - close[i - 1]))
+        for i in range(1, count)
+    ]
+    atr_tail = smooth_reference(true_range, period, 1 / period)
+    atr: list[float | None] = [None, *atr_tail]
+
+    plus_dm, minus_dm = [], []
+    for i in range(1, count):
+        up_move, down_move = high[i] - high[i - 1], low[i - 1] - low[i]
+        plus_dm.append(up_move if up_move > down_move and up_move > 0 else 0.0)
+        minus_dm.append(down_move if down_move > up_move and down_move > 0 else 0.0)
+    plus = smooth_reference(plus_dm, period, 1 / period)
+    minus = smooth_reference(minus_dm, period, 1 / period)
+    dx = []
+    for up, down, spread in zip(plus, minus, atr_tail, strict=True):
+        if up is None or down is None or spread is None:
+            continue
+        plus_di, minus_di = 100 * up / spread, 100 * down / spread
+        dx.append(100 * abs(plus_di - minus_di) / (plus_di + minus_di))
+    adx_tail = smooth_reference(dx, period, 1 / period)
+    adx: list[float | None] = [None] * (count - len(adx_tail)) + adx_tail
+
+    fast = smooth_reference(close, 12, 2 / 13)
+    slow = smooth_reference(close, 26, 2 / 27)
+    macd = [None if a is None or b is None else a - b for a, b in zip(fast, slow, strict=True)]
+    known = [value for value in macd if value is not None]
+    signal_tail = smooth_reference(known, 9, 2 / 10)
+    signal: list[float | None] = [None] * (count - len(signal_tail)) + signal_tail
+
+    highs, lows, closes = make_series(high), make_series(low), make_series(close)
+    assert_matches(compute_rsi(closes), rsi)
+    assert_matches(compute_atr(highs, lows, closes), atr)
+    assert_matches(compute_adx(highs, lows, closes), adx)
+    ours_macd = compute_macd(closes)
+    assert_matches(ours_macd["macd"], macd)
+    assert_matches(ours_macd["macd_signal"], signal)
+
+
+def test_indicator_rejects_missing_value_in_the_middle() -> None:
+    closes = [100.0 + i for i in range(60)]
+    closes[30] = float("nan")
+    with pytest.raises(ValueError, match="빈 값"):
+        compute_rsi(make_series(closes))
+    bars = make_bars(closes)
+    with pytest.raises(ValueError, match="빈 값"):
+        compute_atr(bars["high"], bars["low"], bars["close"])
+
+
+def test_adx_is_zero_when_price_does_not_move_at_all() -> None:
+    bars = make_bars([100.0] * 60, spread=0.0)
+    adx = compute_adx(bars["high"], bars["low"], bars["close"])
+    assert adx.iloc[-1] == pytest.approx(0.0)
+
+
+def test_indicators_stay_empty_when_data_is_shorter_than_period() -> None:
+    assert compute_rsi(make_series([1.0, 2.0, 3.0])).isna().all()

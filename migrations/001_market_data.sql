@@ -1,4 +1,4 @@
--- 종목별 일봉 (수정주가)
+-- 종목별 일봉 (수정주가). 배당·분할 뒤에는 과거 값 전체가 바뀌므로 종목 단위로 통째로 다시 받아 덮어쓴다.
 create table if not exists prices_daily (
     symbol text not null,
     date date not null,
@@ -20,6 +20,6 @@ create table if not exists macro_daily (
     primary key (series, date)
 );
 
--- 공개 키로는 읽히지 않게 한다. 서버는 Postgres 직접 연결을 쓴다.
+-- 공개 키로는 읽히지 않게 한다. 서버는 Postgres 연결 문자열(풀러 주소)로 붙는다.
 alter table prices_daily enable row level security;
 alter table macro_daily enable row level security;

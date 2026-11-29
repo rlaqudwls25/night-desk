@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from datetime import date
 
 import httpx
@@ -41,6 +42,9 @@ def fetch_series(
     except httpx.TransportError as error:
         # 주소에 키가 들어 있어 예외 원문을 그대로 올리지 않는다.
         raise FredError(f"{series_id} 요청에 실패했습니다. ({type(error).__name__})") from None
+    finally:
+        if http is None:
+            client.close()
     if response.status_code != 200:
         raise FredError(f"{series_id} 요청이 거부됐습니다. (HTTP {response.status_code})")
 
@@ -49,7 +53,10 @@ def fetch_series(
         for row in response.json()["observations"]:
             # 휴일 등 값이 없는 날은 "."으로 온다.
             if row["value"] != ".":
-                values[pd.Timestamp(row["date"])] = float(row["value"])
+                value = float(row["value"])
+                if not math.isfinite(value):
+                    raise ValueError(row["value"])
+                values[pd.Timestamp(row["date"])] = value
     except (ValueError, KeyError, TypeError):
         raise FredError(f"{series_id} 응답 형식이 예상과 다릅니다.") from None
     if not values:

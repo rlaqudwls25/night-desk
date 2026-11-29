@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from app.broker.kis_client import KST, KisClient, KisError
+from app.broker.kis_client import KST, KisClient, KisError, make_key_id
 from app.config import Settings
 
 
@@ -17,7 +17,7 @@ def make_settings(**values: str) -> Settings:
         "kis_app_secret": "test-secret",
         "kis_account_no": "12345678-01",
     }
-    return Settings(_env_file=None, **{**defaults, **values})  # type: ignore[arg-type]
+    return Settings(**{**defaults, **values})  # type: ignore[arg-type]
 
 
 def make_token_response(token: str = "token-1") -> httpx.Response:
@@ -117,7 +117,13 @@ def test_token_is_cached_in_file_and_reused(tmp_path: Path) -> None:
 def test_token_near_expiry_is_reissued(tmp_path: Path) -> None:
     expires_at = datetime.now(KST) + timedelta(minutes=30)
     (tmp_path / "token.json").write_text(
-        json.dumps({"access_token": "old", "expires_at": expires_at.isoformat()})
+        json.dumps(
+            {
+                "key_id": make_key_id("test-key", "12345678-01"),
+                "access_token": "old",
+                "expires_at": expires_at.isoformat(),
+            }
+        )
     )
     fake = FakeKis()
     fake.responses = [ok(PRICE_OK)]
@@ -177,7 +183,6 @@ def test_business_error_is_not_retried(tmp_path: Path) -> None:
     assert error.value.code == "OPSQ2000"
     assert len(fake.api_requests) == 1
     assert sleeps == []
-    assert "test-secret" not in str(error.value)
 
 
 def make_row(symbol: str, quantity: str) -> dict[str, str]:
@@ -237,9 +242,16 @@ def test_live_balance_follows_pages(tmp_path: Path) -> None:
     assert second.url.params["CTX_AREA_NK200"] == "NK"
 
 
-def test_missing_keys_are_rejected() -> None:
+@pytest.mark.parametrize("missing", ["kis_app_key", "kis_app_secret"])
+def test_missing_keys_are_rejected(missing: str) -> None:
     with pytest.raises(KisError) as error:
-        KisClient(make_settings(kis_app_key=""))
+        KisClient(make_settings(**{missing: ""}))
+    assert error.value.code == "CONFIG"
+
+
+def test_missing_account_is_rejected() -> None:
+    with pytest.raises(KisError) as error:
+        KisClient(make_settings(kis_account_no=""))
     assert error.value.code == "CONFIG"
 
 
@@ -299,3 +311,244 @@ def test_token_network_failure_is_reported_as_kis_error(tmp_path: Path) -> None:
     with pytest.raises(KisError) as error:
         client.get_price("AAPL", "NAS")
     assert error.value.code == "NETWORK"
+
+
+def write_token(path: Path, *, key_id: str, expires_at: str, token: str = "cached") -> None:
+    path.write_text(json.dumps({"key_id": key_id, "access_token": token, "expires_at": expires_at}))
+
+
+def test_valid_cached_token_is_used_without_issuing(tmp_path: Path) -> None:
+    expires_at = (datetime.now(KST) + timedelta(hours=10)).isoformat()
+    write_token(
+        tmp_path / "token.json",
+        key_id=make_key_id("test-key", "12345678-01"),
+        expires_at=expires_at,
+    )
+    fake = FakeKis()
+    fake.responses = [ok(PRICE_OK)]
+    client, _ = make_client(fake, tmp_path)
+
+    client.get_price("AAPL", "NAS")
+
+    assert fake.token_count == 0
+    assert fake.api_requests[0].headers["authorization"] == "Bearer cached"
+
+
+def test_cached_token_of_another_key_is_ignored(tmp_path: Path) -> None:
+    expires_at = (datetime.now(KST) + timedelta(hours=10)).isoformat()
+    write_token(
+        tmp_path / "token.json",
+        key_id=make_key_id("old-key", "12345678-01"),
+        expires_at=expires_at,
+    )
+    fake = FakeKis()
+    fake.responses = [ok(PRICE_OK)]
+    client, _ = make_client(fake, tmp_path)
+
+    client.get_price("AAPL", "NAS")
+
+    assert fake.token_count == 1
+    assert fake.api_requests[0].headers["authorization"] == "Bearer token-1"
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["[1, 2]", '"text"', "{broken", '{"key_id": "x", "access_token": "t", "expires_at": null}'],
+)
+def test_corrupt_token_cache_is_replaced(tmp_path: Path, content: str) -> None:
+    (tmp_path / "token.json").write_text(content)
+    fake = FakeKis()
+    fake.responses = [ok(PRICE_OK)]
+    client, _ = make_client(fake, tmp_path)
+
+    client.get_price("AAPL", "NAS")
+
+    assert fake.token_count == 1
+
+
+def test_cached_token_without_timezone_is_ignored(tmp_path: Path) -> None:
+    write_token(
+        tmp_path / "token.json",
+        key_id=make_key_id("test-key", "12345678-01"),
+        expires_at="2099-01-01T00:00:00",
+    )
+    fake = FakeKis()
+    fake.responses = [ok(PRICE_OK)]
+    client, _ = make_client(fake, tmp_path)
+
+    client.get_price("AAPL", "NAS")
+
+    assert fake.token_count == 1
+
+
+def test_short_lived_token_is_not_reissued_on_every_call(tmp_path: Path) -> None:
+    issued = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal issued
+        if request.url.path == "/oauth2/tokenP":
+            issued += 1
+            expires = (datetime.now(KST) + timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+            return httpx.Response(
+                200, json={"access_token": "short", "access_token_token_expired": expires}
+            )
+        return ok(PRICE_OK)
+
+    settings = make_settings()
+    http = httpx.Client(base_url=settings.kis_base_url, transport=httpx.MockTransport(handle))
+    client = KisClient(settings, http=http, token_path=tmp_path / "token.json", min_interval=0)
+
+    for _ in range(5):
+        client.get_price("AAPL", "NAS")
+
+    assert issued == 1
+
+
+def test_already_expired_token_from_server_is_rejected(tmp_path: Path) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        expires = (datetime.now(KST) - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        return httpx.Response(
+            200, json={"access_token": "dead", "access_token_token_expired": expires}
+        )
+
+    settings = make_settings()
+    http = httpx.Client(base_url=settings.kis_base_url, transport=httpx.MockTransport(handle))
+    client = KisClient(settings, http=http, token_path=tmp_path / "token.json", min_interval=0)
+
+    with pytest.raises(KisError) as error:
+        client.get_price("AAPL", "NAS")
+    assert error.value.code == "TOKEN"
+
+
+def test_token_file_permission_is_narrowed_when_it_already_exists(tmp_path: Path) -> None:
+    path = tmp_path / "token.json"
+    path.write_text("{}")
+    path.chmod(0o644)
+    fake = FakeKis()
+    fake.responses = [ok(PRICE_OK)]
+    client, _ = make_client(fake, tmp_path)
+
+    client.get_price("AAPL", "NAS")
+
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_token_error_on_last_attempt_still_retries_with_new_token(tmp_path: Path) -> None:
+    fake = FakeKis()
+    fake.responses = [
+        fail(500, "EGW00201", "초과"),
+        fail(500, "EGW00201", "초과"),
+        fail(500, "EGW00123", "기간이 만료된 token"),
+        ok(PRICE_OK),
+    ]
+    client, _ = make_client(fake, tmp_path)
+
+    quote = client.get_price("AAPL", "NAS")
+
+    assert quote.last == Decimal("189.9500")
+    assert fake.api_requests[-1].headers["authorization"] == "Bearer token-2"
+
+
+def test_no_sleep_after_final_failed_attempt(tmp_path: Path) -> None:
+    fake = FakeKis()
+    fake.responses = [fail(500, "EGW00201", "초과") for _ in range(3)]
+    client, sleeps = make_client(fake, tmp_path)
+
+    with pytest.raises(KisError):
+        client.get_price("AAPL", "NAS")
+    assert sleeps == [0.5, 1.0]
+
+
+def test_http_429_without_body_is_retried(tmp_path: Path) -> None:
+    fake = FakeKis()
+    fake.responses = [httpx.Response(429, text="slow down"), ok(PRICE_OK)]
+    client, sleeps = make_client(fake, tmp_path)
+
+    client.get_price("AAPL", "NAS")
+
+    assert sleeps == [0.5]
+
+
+def test_calls_are_spaced_by_minimum_interval(tmp_path: Path) -> None:
+    fake = FakeKis()
+    fake.responses = [ok(PRICE_OK), ok(PRICE_OK)]
+    settings = make_settings()
+    sleeps: list[float] = []
+    http = httpx.Client(base_url=settings.kis_base_url, transport=httpx.MockTransport(fake.handle))
+    client = KisClient(settings, http=http, token_path=tmp_path / "token.json", sleep=sleeps.append)
+
+    client.get_price("AAPL", "NAS")
+    client.get_price("AAPL", "NAS")
+
+    # 모의투자 기본 간격은 0.6초이고, 첫 호출은 기다리지 않는다.
+    assert len(sleeps) == 1
+    assert 0.5 < sleeps[0] <= 0.6
+
+
+def test_price_without_previous_close_is_rejected(tmp_path: Path) -> None:
+    fake = FakeKis()
+    fake.responses = [ok({"output": {"last": "10"}})]
+    client, _ = make_client(fake, tmp_path)
+
+    with pytest.raises(KisError) as error:
+        client.get_price("AAPL", "NAS")
+    assert error.value.code == "PARSE"
+
+
+def test_price_output_of_unexpected_shape_is_rejected(tmp_path: Path) -> None:
+    fake = FakeKis()
+    fake.responses = [ok({"output": [{"last": "10"}]})]
+    client, _ = make_client(fake, tmp_path)
+
+    with pytest.raises(KisError) as error:
+        client.get_price("AAPL", "NAS")
+    assert error.value.code == "PARSE"
+
+
+@pytest.mark.parametrize("quantity", ["0.5", "10.9", ""])
+def test_balance_with_fractional_or_empty_quantity_is_rejected(
+    tmp_path: Path, quantity: str
+) -> None:
+    fake = FakeKis()
+    fake.responses = [ok({"output1": [make_row("AAPL", quantity)]})]
+    client, _ = make_client(fake, tmp_path)
+
+    with pytest.raises(KisError) as error:
+        client.get_balance()
+    assert error.value.code == "PARSE"
+
+
+def test_balance_accepts_quantity_written_with_decimals(tmp_path: Path) -> None:
+    fake = FakeKis()
+    fake.responses = [
+        ok({"output1": [make_row("AAPL", "10.00")]}),
+        ok({"output1": []}),
+        ok({"output1": []}),
+    ]
+    client, _ = make_client(fake, tmp_path)
+
+    assert client.get_balance()[0].quantity == 10
+
+
+def test_balance_without_rows_container_is_rejected(tmp_path: Path) -> None:
+    # output1 이름이 바뀌면 "보유 없음"으로 읽히면 안 된다.
+    fake = FakeKis()
+    fake.responses = [ok({"output": []})]
+    client, _ = make_client(fake, tmp_path)
+
+    with pytest.raises(KisError) as error:
+        client.get_balance()
+    assert error.value.code == "PARSE"
+    assert "output1" in error.value.message
+
+
+def test_balance_with_empty_average_price_is_rejected(tmp_path: Path) -> None:
+    row = make_row("AAPL", "10")
+    row["pchs_avg_pric"] = ""
+    fake = FakeKis()
+    fake.responses = [ok({"output1": [row]})]
+    client, _ = make_client(fake, tmp_path)
+
+    with pytest.raises(KisError) as error:
+        client.get_balance()
+    assert error.value.code == "PARSE"

@@ -6,3 +6,19 @@ services:
     # 외부에 공개하지 않는다. 접속은 SSH 터널로 한다.
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:
+      # 컨테이너를 교체해도 토큰을 다시 발급받지 않게 한다(발급은 1분에 1회 제한).
+      - token-cache:/srv/.cache
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  token-cache:

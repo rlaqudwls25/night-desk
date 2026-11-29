@@ -1,6 +1,26 @@
 from __future__ import annotations
 
+import numpy as np
 import pandas as pd
+
+
+def smooth_seeded(values: pd.Series[float], period: int, alpha: float) -> pd.Series[float]:
+    # 첫 period개의 단순평균에서 시작하는 교과서 방식이라 차트 값과 처음부터 일치한다.
+    data = values.to_numpy(dtype=float)
+    result = np.full(len(data), np.nan)
+    filled = ~np.isnan(data)
+    if filled.any():
+        start = int(filled.argmax())
+        # 중간의 빈 값을 건너뛰면 틀린 지표가 조용히 나온다.
+        if np.isnan(data[start:]).any():
+            raise ValueError("지표 입력 중간에 빈 값이 있습니다. 데이터를 확인해 주세요.")
+        if len(data) - start >= period:
+            level = float(data[start : start + period].mean())
+            result[start + period - 1] = level
+            for position in range(start + period, len(data)):
+                level += alpha * (data[position] - level)
+                result[position] = level
+    return pd.Series(result, index=values.index)
 
 
 def compute_sma(values: pd.Series[float], period: int) -> pd.Series[float]:
@@ -8,12 +28,12 @@ def compute_sma(values: pd.Series[float], period: int) -> pd.Series[float]:
 
 
 def compute_ema(values: pd.Series[float], period: int) -> pd.Series[float]:
-    return values.ewm(span=period, adjust=False, min_periods=period).mean()
+    return smooth_seeded(values, period, 2 / (period + 1))
 
 
 def smooth_wilder(values: pd.Series[float], period: int) -> pd.Series[float]:
     # RSI·ATR·ADX가 쓰는 와일더 평활(알파 = 1/기간)
-    return values.ewm(alpha=1 / period, adjust=False, min_periods=period).mean()
+    return smooth_seeded(values, period, 1 / period)
 
 
 def compute_rsi(close: pd.Series[float], period: int = 14) -> pd.Series[float]:
@@ -42,7 +62,8 @@ def compute_true_range(
     ranges = pd.concat(
         [high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1
     )
-    return ranges.max(axis=1)
+    # 전일 종가가 없는 첫 행과 빈 값이 있는 행은 비워 둔다.
+    return ranges.max(axis=1, skipna=False)
 
 
 def compute_atr(
@@ -56,14 +77,17 @@ def compute_adx(
 ) -> pd.Series[float]:
     up = high.diff()
     down = -low.diff()
-    plus_dm = up.where((up > down) & (up > 0), 0.0)
-    minus_dm = down.where((down > up) & (down > 0), 0.0)
+    known = up.notna() & down.notna()
+    plus_dm = up.where((up > down) & (up > 0), 0.0).where(known)
+    minus_dm = down.where((down > up) & (down > 0), 0.0).where(known)
 
     atr = compute_atr(high, low, close, period)
     plus_di = 100 * smooth_wilder(plus_dm, period) / atr
     minus_di = 100 * smooth_wilder(minus_dm, period) / atr
     di_sum = plus_di + minus_di
-    dx = (100 * (plus_di - minus_di).abs() / di_sum).mask(di_sum == 0, 0.0)
+    dx = 100 * (plus_di - minus_di).abs() / di_sum
+    # 움직임이 전혀 없는 구간은 0/0이라 추세 없음으로 둔다.
+    dx = dx.mask((atr == 0) | (di_sum == 0), 0.0)
     return smooth_wilder(dx, period)
 
 

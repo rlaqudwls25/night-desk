@@ -1,0 +1,8 @@
+services:
+  app:
+    build: .
+    env_file: .env
+    restart: unless-stopped
+    # 외부에 공개하지 않는다. 접속은 SSH 터널로 한다.
+    ports:
+      - "127.0.0.1:8000:8000"

@@ -24,3 +24,6 @@ data_cache/
 .DS_Store
 .idea/
 .vscode/
+
+# 토큰 캐시
+.cache/

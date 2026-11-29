@@ -16,11 +16,6 @@ uvicorn app.main:app --reload
 
 `http://127.0.0.1:8000/health`가 `{"status":"ok","trading_env":"paper"}`를 돌려주면 된다.
 
-## 모의투자와 실전
-
-`TRADING_ENV`가 `paper`면 KIS 모의투자 서버로, `live`면 실전 서버로 붙는다. 기본값은 `paper`다.
-`live`는 `LIVE_CONFIRM`에 계좌번호 앞 8자리의 마지막 4자리를 넣어야 시작된다.
-
 ## 검사
 
 ```bash
